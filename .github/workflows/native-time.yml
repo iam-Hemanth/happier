@@ -1,0 +1,157 @@
+name: Check native compile
+'on':
+  push:
+    branches:
+    - ci/native-time
+permissions:
+  contents: read
+env:
+  GIT_HTTP_LOW_SPEED_LIMIT: '1000'
+  GIT_HTTP_LOW_SPEED_TIME: '60'
+  HAPPIER_UI_VENDOR_WEB_ASSETS: '0'
+  HAPPIER_PROTOCOL_EXPORTS_REFRESH: ${{ github.event_name == 'workflow_dispatch' && (github.ref == 'refs/heads/v0.3' || startsWith(github.ref, 'refs/heads/candidate/')) && startsWith(github.workflow, 'CI ') && '1' || '0' }}
+jobs:
+  native:
+    name: Pre-release native compile (${{ matrix.platform }})
+    runs-on: ${{ matrix.platform == 'ios' && 'xcode-27' || 'ubuntu-24.04' }}
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        platform:
+        - android
+    env:
+      CI: '1'
+      EXPO_NO_TELEMETRY: '1'
+    steps:
+    - name: Checkout
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        ref: ${{ github.event_name == 'schedule' && 'v0.3' || github.sha }}
+        persist-credentials: false
+    - name: Setup Node
+      uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+      with:
+        node-version-file: .node-version
+    - name: Load canonical native build environment
+      run: 'node --input-type=module <<''NODE''
+
+        import { appendFileSync } from ''node:fs'';
+
+        import { createEasLocalBuildEnv } from ''./scripts/pipeline/expo/eas-local-build-env.mjs'';
+
+        import { resolveEasBuildProfileEnv } from ''./scripts/pipeline/expo/resolve-eas-build-profile-env.mjs'';
+
+        const profile = resolveEasBuildProfileEnv({ easJsonPath: ''apps/ui/eas.json'', profileId: ''preview'' });
+
+        // Android takes the release build''s memory limits for hosted runners.
+
+        const env = ''${{ matrix.platform }}'' === ''android'' ? createEasLocalBuildEnv({ baseEnv: profile, platform: ''android'' }) : profile;
+
+        for (const [key, value] of Object.entries(env)) appendFileSync(process.env.GITHUB_ENV, `${key}=${value}\n`);
+
+        NODE
+
+        '
+    - name: Select hosted Android Java toolchain
+      if: ${{ matrix.platform == 'android' }}
+      run: 'test -d "$JAVA_HOME_17_X64"
+
+        test -d "$ANDROID_HOME"
+
+        echo "JAVA_HOME=$JAVA_HOME_17_X64" >> "$GITHUB_ENV"
+
+        echo "$JAVA_HOME_17_X64/bin" >> "$GITHUB_PATH"
+
+        '
+    - name: Setup Xcode (pin)
+      if: ${{ matrix.platform == 'ios' }}
+      uses: ./.github/actions/setup-xcode
+      with:
+        xcode_version: '27.1'
+    - name: Reclaim iOS runner disk
+      if: ${{ matrix.platform == 'ios' }}
+      uses: ./.github/actions/reclaim-ios-runner-disk
+    - uses: ./.github/actions/omit-fsl-workspaces
+    - name: Install dependencies
+      env:
+        HAPPIER_INSTALL_SCOPE: release-runtime
+        HAPPIER_EAS_ENSURE_UI_WORKSPACES_BUILT: '0'
+      uses: ./.github/actions/install-pnpm-dependencies
+      with:
+        args: --frozen-lockfile
+    - name: Prepare Rust for the native modules
+      run: node packages/iroh-native/scripts/ensure-rust-toolchain.mjs --platform ${{ matrix.platform }}
+    - name: Generate native project
+      working-directory: apps/ui
+      run: pnpm exec expo prebuild --platform ${{ matrix.platform }} --no-install
+    - name: Apply canonical native patches
+      working-directory: apps/ui
+      run: pnpm run eas-build-post-install
+    - name: Resolve Android native cache inputs
+      if: ${{ matrix.platform == 'android' }}
+      id: android_native_inputs
+      run: node scripts/pipeline/expo/native-build-cache-inputs.mjs HEAD android
+    - name: Restore Android native build inputs
+      if: ${{ matrix.platform == 'android' }}
+      id: android_native_cache
+      uses: ./.github/actions/cache-android-native-inputs
+      with:
+        digest: ${{ steps.android_native_inputs.outputs.digest }}
+    - name: Compile Android Debug
+      if: ${{ matrix.platform == 'android' }}
+      working-directory: apps/ui/android
+      run: ./gradlew :app:assembleDebug --profile
+    - name: Save Android native build inputs
+      if: ${{ matrix.platform == 'android' && (github.event_name == 'schedule' || (github.event_name == 'push' && github.ref == 'refs/heads/dev')) && steps.android_native_cache.outputs.save-key != '' }}
+      uses: ./.github/actions/cache-android-native-inputs
+      with:
+        save-key: ${{ steps.android_native_cache.outputs.save-key }}
+    - name: Verify Android native shared content vectors and inflate ceiling
+      if: ${{ matrix.platform == 'android' }}
+      run: "# JNI fixture runs on the runner. Use the same signed source as the Android build.\nexport HAPPIER_NATIVE_TEST_LIBSODIUM_ROOT=\"$RUNNER_TEMP/libsodium-host\"\n(\n  cd \"$RUNNER_TEMP\"\n  node --input-type=module -e '\n    import { writeFile } from \"node:fs/promises\";\n    const { readVerifiedLibsodiumSource } = await import(process.argv[1]);\n    await writeFile(\"libsodium.tar.gz\", await readVerifiedLibsodiumSource());\n  ' \"$GITHUB_WORKSPACE/apps/stack/scripts/utils/expo/libsodiumRelease.mjs\"\n  mkdir verified-host-libsodium\n  tar -xzf libsodium.tar.gz --strip-components=1 -C verified-host-libsodium\n  cd verified-host-libsodium\n  ./configure --prefix=\"$HAPPIER_NATIVE_TEST_LIBSODIUM_ROOT\" --disable-shared --enable-static --with-pic\n  make -j\"$(nproc)\"\n  make install\n)\nnode --conditions=happier-source --import ./packages/cli-common/registerSourceRuntime.mjs --test --test-name-pattern=\"Android worker opens shared content vectors\" apps/ui/modules/happier-activity-notifications/tests/nativeAlertTurnIdentityJvm.test.mjs\n"
+    - name: Resolve iOS native cache inputs
+      if: ${{ matrix.platform == 'ios' }}
+      id: ios_native_inputs
+      run: node scripts/pipeline/expo/native-build-cache-inputs.mjs HEAD ios
+    - name: Restore iOS native build inputs
+      if: ${{ matrix.platform == 'ios' }}
+      id: ios_native_cache
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+      with:
+        path: ~/Library/Caches/CocoaPods
+        key: ios-native-v1-${{ runner.os }}-${{ steps.ios_native_inputs.outputs.digest }}
+        restore-keys: ios-native-v1-${{ runner.os }}-
+    - name: Install iOS pods
+      if: ${{ matrix.platform == 'ios' }}
+      working-directory: apps/ui/ios
+      run: pod install
+    - name: Compile unsigned iOS simulator app
+      if: ${{ matrix.platform == 'ios' }}
+      working-directory: apps/ui
+      run: "set -euo pipefail\nworkspaces=(ios/*.xcworkspace)\nworkspace=\"${workspaces[0]}\"\nscheme=\"$(basename \"$workspace\" .xcworkspace)\"\nxcodebuild -workspace \"$workspace\" -scheme \"$scheme\" \\\n  -sdk iphonesimulator -configuration Debug \\\n  -destination 'generic/platform=iOS Simulator' \\\n  -derivedDataPath \"$RUNNER_TEMP/native-derived-data\" \\\n  build CODE_SIGNING_ALLOWED=NO\n"
+    - name: Save iOS native build inputs
+      if: ${{ matrix.platform == 'ios' && (github.event_name == 'schedule' || (github.event_name == 'push' && github.ref == 'refs/heads/dev')) && steps.ios_native_cache.outputs['cache-hit'] != 'true' }}
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+      with:
+        path: ~/Library/Caches/CocoaPods
+        key: ${{ steps.ios_native_cache.outputs.cache-primary-key }}
+    - name: Verify Swift native shared content vectors and inflate ceiling
+      if: ${{ matrix.platform == 'ios' }}
+      run: 'node -e ''if (process.platform !== "darwin") throw new Error("Required Swift native fixture check needs Darwin")''
+
+        node --test apps/ui/modules/happier-crypto-worker/tests/contentCodec.swift.test.mjs
+
+        '
+    - name: Verify native notification response completion
+      if: ${{ matrix.platform == 'ios' }}
+      working-directory: apps/ui
+      run: pnpm run test:notifications:ios-native:local
+    - name: Keep the Gradle profile
+      if: always()
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+      with:
+        name: gradle-profile
+        path: apps/ui/android/build/reports/profile
+    timeout-minutes: 170
