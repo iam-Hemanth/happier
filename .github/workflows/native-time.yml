@@ -102,7 +102,9 @@ jobs:
     - name: Compile Android Debug
       if: ${{ matrix.platform == 'android' }}
       working-directory: apps/ui/android
-      run: ./gradlew :app:assembleDebug --profile
+      run: '(while sleep 15; do free -m | awk ''NR==2{printf "[memory] %d MB available, ", $7} NR==3{print $3 " MB swapped"}''; ps -eo rss=,args= --sort=-rss | head -3 | cut -c1-90 | sed ''s/^/[memory]   /''; done) &
+
+        ./gradlew :app:assembleDebug --profile'
     - name: Save Android native build inputs
       if: ${{ matrix.platform == 'android' && (github.event_name == 'schedule' || (github.event_name == 'push' && github.ref == 'refs/heads/dev')) && steps.android_native_cache.outputs.save-key != '' }}
       uses: ./.github/actions/cache-android-native-inputs
